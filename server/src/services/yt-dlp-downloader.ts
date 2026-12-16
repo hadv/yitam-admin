@@ -36,12 +36,64 @@ export interface YtDlpDownloadOptions {
   browserProfile?: string; // Optional browser profile name (e.g., 'Default', 'Profile 1')
   outputTemplate?: string;
   extractAudio?: boolean;
-  audioFormat?: 'mp3' | 'aac' | 'flac' | 'wav';
+  audioFormat?: 'mp3' | 'aac' | 'm4a' | 'flac' | 'wav';
+  /**
+   * Exact list of format selectors to try, in order. When set, the generic quality
+   * fallbacks are NOT appended (so a constraint such as height<=720 or ext=mp4 is kept).
+   */
+  formatFallbacks?: string[];
+  /** Aborting kills the running yt-dlp process and stops trying further formats. */
+  signal?: AbortSignal;
 }
 
+const createAbortError = () => {
+  const error = new Error('Download aborted');
+  error.name = 'AbortError';
+  return error;
+};
+
 // Ensure downloads directory exists
-const DOWNLOADS_DIR = path.join(process.cwd(), 'downloads');
-const COOKIES_DIR = path.join(process.cwd(), 'cookies');
+export const DOWNLOADS_DIR = path.join(process.cwd(), 'downloads');
+export const COOKIES_DIR = path.join(process.cwd(), 'cookies');
+
+/** Absolute path of the yt-dlp binary used by every spawn in this codebase. */
+export const YTDLP_PATH = '/usr/local/bin/yt-dlp';
+
+/** Anti-bot options shared by every yt-dlp invocation. */
+export const YTDLP_ANTI_BOT_ARGS: readonly string[] = [
+  '--extractor-retries', '5',
+  '--no-check-certificates',
+  '--remote-components', 'ejs:github'
+];
+
+/** Spawn options (env + cwd) used for yt-dlp child processes. */
+export const getYtDlpSpawnOptions = () => ({
+  env: {
+    ...process.env,
+    PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin'
+  },
+  cwd: process.cwd()
+});
+
+/**
+ * Build the yt-dlp cookie arguments. Browser cookies win over a cookies file,
+ * matching the behaviour of the download functions below.
+ * Callers are responsible for validating the values first.
+ */
+export const buildYtDlpCookieArgs = (opts: {
+  cookiesFile?: string;
+  cookiesFromBrowser?: string;
+  browserProfile?: string;
+}): string[] => {
+  if (opts.cookiesFromBrowser) {
+    const auth = opts.browserProfile ? `${opts.cookiesFromBrowser}:${opts.browserProfile}` : opts.cookiesFromBrowser;
+    return ['--cookies-from-browser', auth];
+  }
+  if (opts.cookiesFile && fs.existsSync(opts.cookiesFile)) {
+    return ['--cookies', opts.cookiesFile];
+  }
+  return [];
+};
 
 if (!fs.existsSync(DOWNLOADS_DIR)) {
   fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
@@ -212,6 +264,10 @@ const getFormatFallbacks = (options: YtDlpDownloadOptions): string[] => {
     return ['bestaudio']; // For audio extraction, format is handled by --extract-audio
   }
 
+  if (options.formatFallbacks && options.formatFallbacks.length > 0) {
+    return [...options.formatFallbacks];
+  }
+
   // Build progressive fallback list starting with user preferences
   const fallbackFormats: string[] = [];
 
@@ -307,6 +363,7 @@ const downloadWithFormatFallback = async (
   console.log(`🎬 Starting download with ${formatOptions.length} format fallback options:`, formatOptions);
 
   for (let i = 0; i < formatOptions.length; i++) {
+    if (options.signal?.aborted) throw createAbortError();
     const format = formatOptions[i];
     console.log(`🎯 Attempting download with format: ${format} (attempt ${i + 1}/${formatOptions.length})`);
 
@@ -328,6 +385,7 @@ const downloadWithFormatFallback = async (
 
       return result;
     } catch (error: any) {
+      if (options.signal?.aborted) throw createAbortError();
       lastError = error.message;
       console.log(`❌ Format ${format} failed: ${error.message}`);
 
@@ -359,6 +417,10 @@ const attemptDownloadWithFormat = async (
     const videoId = extractYouTubeId(youtubeUrl);
     if (!videoId) {
       reject(new Error('Invalid YouTube URL'));
+      return;
+    }
+    if (options.signal?.aborted) {
+      reject(createAbortError());
       return;
     }
 
@@ -414,6 +476,16 @@ const attemptDownloadWithFormat = async (
     const ytdlp = spawn(ytdlpPath, args, spawnOptions);
     let finalFilePath = '';
     let errorOutput = '';
+
+    // Kill yt-dlp when the caller aborts (e.g. job cancelled or stalled)
+    const onAbort = () => {
+      console.log('🛑 Aborting yt-dlp download');
+      ytdlp.kill('SIGTERM');
+      setTimeout(() => {
+        if (ytdlp.exitCode === null && ytdlp.signalCode === null) ytdlp.kill('SIGKILL');
+      }, 5000).unref();
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
 
     ytdlp.stdout.on('data', (data) => {
       const output = data.toString();
@@ -502,14 +574,22 @@ const attemptDownloadWithFormat = async (
     });
 
     ytdlp.on('close', (code) => {
+      options.signal?.removeEventListener('abort', onAbort);
+      if (options.signal?.aborted) {
+        reject(createAbortError());
+        return;
+      }
       if (code !== 0) {
         reject(new Error(`yt-dlp failed with code ${code}: ${errorOutput}`));
         return;
       }
 
+      // Look next to the output template (DOWNLOADS_DIR unless a custom template was given)
+      const outputDir = path.dirname(outputTemplate);
+
       if (!finalFilePath) {
         // Try to find the downloaded file
-        const files = fs.readdirSync(DOWNLOADS_DIR);
+        const files = fs.readdirSync(outputDir);
         const videoFiles = files.filter(file => file.startsWith(videoId!));
         if (videoFiles.length > 0) {
           // Prefer merged files (mkv, mp4) over separate streams (f137, f251, etc.)
@@ -519,10 +599,10 @@ const attemptDownloadWithFormat = async (
           );
 
           if (mergedFiles.length > 0) {
-            finalFilePath = path.join(DOWNLOADS_DIR, mergedFiles[0]);
+            finalFilePath = path.join(outputDir, mergedFiles[0]);
             console.log(`📁 Found merged file: ${finalFilePath}`);
           } else {
-            finalFilePath = path.join(DOWNLOADS_DIR, videoFiles[0]);
+            finalFilePath = path.join(outputDir, videoFiles[0]);
             console.log(`📁 Found file: ${finalFilePath}`);
           }
         } else {
@@ -533,14 +613,14 @@ const attemptDownloadWithFormat = async (
 
       // Clean up temporary stream files if they exist
       try {
-        const files = fs.readdirSync(DOWNLOADS_DIR);
+        const files = fs.readdirSync(outputDir);
         const tempFiles = files.filter(file =>
           file.startsWith(videoId!) &&
           (file.includes('.f1') || file.includes('.f2') || file.includes('.f3'))
         );
 
         for (const tempFile of tempFiles) {
-          const tempPath = path.join(DOWNLOADS_DIR, tempFile);
+          const tempPath = path.join(outputDir, tempFile);
           fs.unlinkSync(tempPath);
           console.log(`🗑️ Cleaned up temporary file: ${tempFile}`);
         }
@@ -552,6 +632,7 @@ const attemptDownloadWithFormat = async (
     });
 
     ytdlp.on('error', (error) => {
+      options.signal?.removeEventListener('abort', onAbort);
       reject(new Error(`Failed to spawn yt-dlp: ${error.message}`));
     });
   });
@@ -574,7 +655,13 @@ export const downloadVideoWithYtDlp = async (
       }
 
       // Get video info first
-      const videoInfo = await getYtDlpVideoInfo(youtubeUrl, options.cookiesFile, options.cookiesFromBrowser);
+      const videoInfo = await getYtDlpVideoInfo(
+        youtubeUrl,
+        options.cookiesFile,
+        options.cookiesFromBrowser,
+        options.browserProfile
+      );
+      if (options.signal?.aborted) throw createAbortError();
 
       // Sanitize filename
       const sanitizedTitle = videoInfo.title

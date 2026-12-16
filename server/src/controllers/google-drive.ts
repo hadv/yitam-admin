@@ -11,6 +11,15 @@ import {
   RenameResult
 } from '../services/google-drive';
 import { validateClientToken } from '../services/youtube-auth';
+import {
+  getPlaylistPreview,
+  startPlaylistJob,
+  listJobs as listPlaylistJobsForUser,
+  getJob as getPlaylistJobForUser,
+  cancelJob as cancelPlaylistJobForUser,
+  PlaylistDriveError,
+  StartPlaylistJobRequest
+} from '../services/playlist-drive';
 
 /**
  * Sync files from server directory to Google Drive
@@ -364,5 +373,130 @@ export const renameYoutubeFiles = async (req: Request, res: Response) => {
       message: 'Failed to rename files',
       error: error instanceof Error ? error.message : 'Unknown error'
     });
+  }
+};
+
+// ============================================================================
+// YouTube playlist -> Google Drive
+// ============================================================================
+
+/**
+ * Validate 'Authorization: Bearer <token>'. Sends a 401 and returns null when missing/invalid.
+ */
+const authenticatePlaylistRequest = async (
+  req: Request,
+  res: Response
+): Promise<{ userId: string; accessToken: string } | null> => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ message: 'Authorization header with Bearer token is required' });
+    return null;
+  }
+  const accessToken = authHeader.substring(7).trim();
+  const tokenValidation = accessToken ? await validateClientToken(accessToken) : null;
+  if (!tokenValidation) {
+    res.status(401).json({ message: 'Invalid or expired access token' });
+    return null;
+  }
+  return { userId: tokenValidation.userId, accessToken };
+};
+
+const sendPlaylistError = (res: Response, error: unknown, fallbackMessage: string) => {
+  if (error instanceof PlaylistDriveError) {
+    return res.status(error.status).json({ message: error.message });
+  }
+  console.error(`${fallbackMessage}:`, error);
+  return res.status(500).json({
+    message: fallbackMessage,
+    error: error instanceof Error ? error.message : 'Unknown error'
+  });
+};
+
+/**
+ * Preview a YouTube playlist (list of videos) without downloading anything
+ */
+export const previewPlaylist = async (req: Request, res: Response) => {
+  try {
+    const { playlistUrl, cookiesFromBrowser, browserProfile, cookiesFileName } = req.body || {};
+    if (!playlistUrl || typeof playlistUrl !== 'string') {
+      return res.status(400).json({ message: 'playlistUrl is required' });
+    }
+
+    // Public playlists need no auth. Using the server's YouTube cookies (which can read the
+    // owner's private playlists, Liked videos, Watch Later...) requires a signed-in caller.
+    if (cookiesFromBrowser || browserProfile || cookiesFileName) {
+      if (!req.headers.authorization) {
+        return res.status(401).json({ message: 'Sign in with Google to load a playlist using YouTube cookies' });
+      }
+      const auth = await authenticatePlaylistRequest(req, res);
+      if (!auth) return;
+    }
+
+    const playlist = await getPlaylistPreview(playlistUrl, { cookiesFromBrowser, browserProfile, cookiesFileName });
+    res.status(200).json({ playlist });
+  } catch (error) {
+    sendPlaylistError(res, error, 'Failed to load playlist');
+  }
+};
+
+/**
+ * Start a background job that downloads a playlist and uploads it to a Drive folder
+ */
+export const startPlaylistJobHandler = async (req: Request, res: Response) => {
+  try {
+    const auth = await authenticatePlaylistRequest(req, res);
+    if (!auth) return;
+
+    const job = startPlaylistJob((req.body || {}) as StartPlaylistJobRequest, auth);
+    res.status(202).json({ job });
+  } catch (error) {
+    sendPlaylistError(res, error, 'Failed to start playlist job');
+  }
+};
+
+/**
+ * List the caller's playlist jobs (newest first, without items)
+ */
+export const listPlaylistJobs = async (req: Request, res: Response) => {
+  try {
+    const auth = await authenticatePlaylistRequest(req, res);
+    if (!auth) return;
+
+    res.status(200).json({ jobs: listPlaylistJobsForUser(auth.userId) });
+  } catch (error) {
+    sendPlaylistError(res, error, 'Failed to list playlist jobs');
+  }
+};
+
+/**
+ * Get one playlist job with per-video items
+ */
+export const getPlaylistJob = async (req: Request, res: Response) => {
+  try {
+    const auth = await authenticatePlaylistRequest(req, res);
+    if (!auth) return;
+
+    const job = getPlaylistJobForUser(req.params.jobId, auth.userId);
+    if (!job) {
+      return res.status(404).json({ message: 'Job not found' });
+    }
+    res.status(200).json({ job });
+  } catch (error) {
+    sendPlaylistError(res, error, 'Failed to get playlist job');
+  }
+};
+
+/**
+ * Cancel a queued or running playlist job
+ */
+export const cancelPlaylistJob = async (req: Request, res: Response) => {
+  try {
+    const auth = await authenticatePlaylistRequest(req, res);
+    if (!auth) return;
+
+    const job = cancelPlaylistJobForUser(req.params.jobId, auth.userId);
+    res.status(200).json({ job });
+  } catch (error) {
+    sendPlaylistError(res, error, 'Failed to cancel playlist job');
   }
 };
