@@ -184,14 +184,33 @@ export const validateClientToken = async (accessToken: string): Promise<{ userId
     const oauth2Client = new google.auth.OAuth2();
     oauth2Client.setCredentials({ access_token: accessToken });
 
+    // Ask Google who the token was issued to and when it really expires. A token minted
+    // for another app (different audience) must never be trusted here, otherwise it
+    // would be paired with the refresh token we hold for that user below.
+    let tokenInfo;
+    try {
+      tokenInfo = await oauth2Client.getTokenInfo(accessToken);
+    } catch (error) {
+      console.error('Error validating client token (tokeninfo):', error instanceof Error ? error.message : error);
+      return null;
+    }
+    if (CLIENT_ID && tokenInfo.aud !== CLIENT_ID && tokenInfo.azp !== CLIENT_ID) {
+      console.warn('Rejected access token issued to a different OAuth client');
+      return null;
+    }
+
     // Try to get user info to verify the token works
     const userInfo = await getUserInfo(oauth2Client);
 
     if (userInfo && userInfo.id) {
-      // Save this token for future use
+      // Save this token for future use with its real expiry (not a guessed one, which
+      // would keep pushing the expiry forward on every request and block refreshes).
+      // Keep any refresh token we already have for this user (from the OAuth callback)
+      // so long-running jobs can refresh.
       tokenStore[userInfo.id] = {
         access_token: accessToken,
-        expiry_date: Date.now() + 3600000 // Assume 1 hour validity
+        refresh_token: tokenStore[userInfo.id]?.refresh_token,
+        expiry_date: tokenInfo.expiry_date || Date.now() + 3600000
       };
 
       return {

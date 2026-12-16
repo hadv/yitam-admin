@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import DocumentUpload from '@components/DocumentUpload'
 import YoutubeUpload from '@components/YoutubeUpload'
 import YoutubeDelete from '@components/YoutubeDelete'
@@ -7,11 +7,60 @@ import FileBrowser from '@components/FileBrowser'
 import VideoStreamingDemo from '@components/VideoStreamingDemo'
 import AuthCallback from '@components/AuthCallback'
 import TranscriptCorrection from '@components/TranscriptCorrection'
+import PlaylistDriveDownloader from '@components/PlaylistDriveDownloader'
+import googleDriveService, {
+  GOOGLE_DRIVE_AUTH_EVENT,
+  GOOGLE_DRIVE_POST_AUTH_TAB_KEY
+} from '@/services/googleDriveService'
+
+type AppTab =
+  | 'document'
+  | 'youtube'
+  | 'youtube-manage'
+  | 'files'
+  | 'video-streaming'
+  | 'transcript-correction'
+  | 'playlist-drive'
 
 function App() {
   const [uploadSuccess, setUploadSuccess] = useState<boolean>(false)
   const [deleteSuccess, setDeleteSuccess] = useState<boolean>(false)
-  const [activeTab, setActiveTab] = useState<'document' | 'youtube' | 'youtube-manage' | 'files' | 'video-streaming' | 'transcript-correction'>('document')
+  const [activeTab, setActiveTab] = useState<AppTab>('document')
+  const [googleAuthError, setGoogleAuthError] = useState<string | null>(null)
+
+  // Capture Google OAuth callback params (?access_token=..&user_id=.. or ?auth_error=..)
+  // on any tab. FileBrowser keeps its own handler; whichever runs first cleans the URL.
+  useEffect(() => {
+    const urlParams = new URLSearchParams(window.location.search)
+    const accessToken = urlParams.get('access_token')
+    const userId = urlParams.get('user_id')
+    const authError = urlParams.get('auth_error')
+    if (!accessToken && !authError) return
+
+    const cleanUrl = () => window.history.replaceState({}, document.title, window.location.pathname)
+
+    let postAuthTab: string | null = null
+    try {
+      postAuthTab = sessionStorage.getItem(GOOGLE_DRIVE_POST_AUTH_TAB_KEY)
+      sessionStorage.removeItem(GOOGLE_DRIVE_POST_AUTH_TAB_KEY)
+    } catch {
+      // storage unavailable
+    }
+
+    if (authError) {
+      console.error('Google authentication error:', authError)
+      setGoogleAuthError(authError)
+      cleanUrl()
+    } else if (accessToken && userId) {
+      googleDriveService.setAccessToken(accessToken)
+      cleanUrl()
+      window.dispatchEvent(new Event(GOOGLE_DRIVE_AUTH_EVENT))
+    }
+
+    if (postAuthTab === 'playlist-drive') {
+      setActiveTab('playlist-drive')
+    }
+  }, [])
 
   // Check if this is the auth callback route
   const isAuthCallback = window.location.pathname === '/auth/callback'
@@ -55,6 +104,15 @@ function App() {
               </div>
             )}
             
+            {googleAuthError && (
+              <div className="mb-4 bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded flex justify-between items-start">
+                <span>Đăng nhập Google thất bại: {googleAuthError}</span>
+                <button onClick={() => setGoogleAuthError(null)} className="ml-4 font-bold" aria-label="Dismiss">
+                  ×
+                </button>
+              </div>
+            )}
+
             {/* Tab navigation */}
             <div className="border-b border-gray-200 mb-6">
               <nav className="-mb-px flex space-x-8">
@@ -118,6 +176,16 @@ function App() {
                 >
                   Transcript Correction
                 </button>
+                <button
+                  onClick={() => setActiveTab('playlist-drive')}
+                  className={`pb-4 px-1 border-b-2 font-medium text-sm ${
+                    activeTab === 'playlist-drive'
+                      ? 'border-blue-500 text-blue-600'
+                      : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+                  }`}
+                >
+                  Playlist → Google Drive
+                </button>
               </nav>
             </div>
             
@@ -152,6 +220,10 @@ function App() {
             ) : activeTab === 'transcript-correction' ? (
               <div>
                 <TranscriptCorrection />
+              </div>
+            ) : activeTab === 'playlist-drive' ? (
+              <div>
+                <PlaylistDriveDownloader />
               </div>
             ) : (
               <div>
